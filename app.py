@@ -5,6 +5,12 @@ from pathlib import Path
 import fitz
 import pandas as pd
 import streamlit as st
+try:
+    from google import genai
+    from google.genai import types
+except Exception:
+    genai = None
+    types = None
 
 st.set_page_config(page_title="IntelliStudy | Learning Studio", page_icon="📘", layout="wide", initial_sidebar_state="expanded")
 DB_PATH = Path(__file__).with_name("intellistudy.db")
@@ -51,6 +57,41 @@ def save_result(document, topic, score, total):
 def results():
     with sqlite3.connect(DB_PATH) as con:
         return pd.read_sql_query("SELECT created_at,document,topic,score,total,accuracy FROM quiz_results ORDER BY id DESC", con)
+
+# -------------------- Real generative AI (Gemini) --------------------
+MODEL = "gemini-2.5-flash"
+
+def get_api_key():
+    key = st.session_state.get("gemini_key", "").strip()
+    if key:
+        return key
+    try:
+        return str(st.secrets.get("GEMINI_API_KEY", "")).strip()
+    except Exception:
+        return ""
+
+def ai_ready():
+    return bool(genai and get_api_key())
+
+def gemini_text(prompt, json_mode=False):
+    if genai is None:
+        raise RuntimeError("Gemini SDK is missing. Update requirements.txt and redeploy.")
+    key = get_api_key()
+    if not key:
+        raise RuntimeError("Add your Gemini API key in the left sidebar to enable real AI understanding.")
+    client = genai.Client(api_key=key)
+    config = types.GenerateContentConfig(temperature=0.25,
+        response_mime_type="application/json" if json_mode else "text/plain")
+    response = client.models.generate_content(model=MODEL, contents=prompt, config=config)
+    answer = (response.text or "").strip()
+    if not answer:
+        raise RuntimeError("Gemini returned an empty response. Please try again.")
+    return answer
+
+def source_context(text, max_chars=18000):
+    # Keep a broad, bounded context window while avoiding page furniture.
+    paras = [x.strip() for x in re.split(r"\n\s*\n", text) if len(x.strip()) > 35]
+    return "\n\n".join(paras[:80])[:max_chars]
 
 # -------------------- PDF processing --------------------
 STOP = set("a an the and or but if then is are was were be been being to of in on for with by from as at into about this that these those it its their they them he she we you your i can may might will would should has have had do does did not no than also such using used use which when where what why how each every both more most less very generally common typical basic main example examples include includes including known called also may can such another than per all any are".split())
@@ -100,16 +141,17 @@ def keyword_counts(text, limit=15):
     return c.most_common(limit)
 
 def summarize(text, count=6):
+    if ai_ready():
+        prompt = f"""You are IntelliStudy, an excellent university study tutor. Create {count} clear, exam-ready key points from the source below. Explain concepts in simple language, preserve definitions, steps, examples and complexity values. Use headings and bullets. Do not mention document titles, page numbers or testing instructions. Do not invent facts; if information is unclear, say so.\nSOURCE:\n{source_context(text)}"""
+        return gemini_text(prompt)
     sents=split_sentences(text)
     if not sents: return "The PDF did not contain enough clean, selectable text to create a reliable summary."
-    freq=dict(keyword_counts(text,100))
-    ranked=[]
-    for i,s in enumerate(sents):
-        terms=tokenize(s)
-        score=sum(freq.get(t,0) for t in terms)/max(len(terms),1)
-        if len(terms)>=8: ranked.append((score,i,s))
+    freq=dict(keyword_counts(text,100)); ranked=[]
+    for i,sent in enumerate(sents):
+        terms=tokenize(sent); score=sum(freq.get(t,0) for t in terms)/max(len(terms),1)
+        if len(terms)>=8: ranked.append((score,i,sent))
     chosen=sorted(sorted(ranked,key=lambda x:x[0],reverse=True)[:count],key=lambda x:x[1])
-    return "\n\n".join(f"{i+1}. {s}" for i,(_,_,s) in enumerate(chosen)) or "Not enough meaningful sentences were found."
+    return "\n\n".join(f"{i+1}. {sent}" for i,(_,_,sent) in enumerate(chosen)) or "Not enough meaningful sentences were found."
 
 # -------------------- Question generation --------------------
 def concept_candidates(text):
@@ -138,35 +180,45 @@ def concept_candidates(text):
     return clean
 
 def build_mcqs(text, limit=8, seed=None):
-    pairs=concept_candidates(text)
-    rng=random.Random(seed)
-    concepts=[p[0] for p in pairs]
-    questions=[]
+    if ai_ready():
+        prompt = f"""You are an expert university examiner. Create up to {limit} distinct, high-quality MCQs using ONLY the source notes below. Test actual understanding and application, not headings, page numbers, document metadata or phrases like 'which term appears'. Each question must have exactly four plausible options, one unambiguous correct option, a concise explanation and a topic label. If the source supports fewer questions, return fewer. Return valid JSON only in this schema: {{\"questions\":[{{\"question\":\"...\",\"options\":[\"...\",\"...\",\"...\",\"...\"],\"answer\":\"exact option text\",\"explanation\":\"...\",\"topic\":\"...\"}}]}}\nSOURCE NOTES:\n{source_context(text)}"""
+        data=json.loads(gemini_text(prompt, json_mode=True)); out=[]
+        for q in data.get("questions",[]):
+            opts=q.get("options",[]); ans=str(q.get("answer", "")).strip()
+            if len(opts)==4 and ans in opts and q.get("question"):
+                out.append({"question":str(q["question"]),"options":[str(x) for x in opts],"answer":ans,
+                            "explanation":str(q.get("explanation","")),"topic":str(q.get("topic","General"))})
+        return out[:limit]
+    pairs=concept_candidates(text); rng=random.Random(seed); concepts=[p[0] for p in pairs]; questions=[]
     for concept,definition,source in pairs:
         distractors=[c for c in concepts if c.lower()!=concept.lower()]
-        # Add stable general distractors only if the PDF has too few concepts.
-        fallback=["Stack","Queue","Linked List","Binary Tree","Graph","Array","Kruskal's Algorithm","AVL Tree","Breadth-First Search","Depth-First Search"]
-        for d in fallback:
-            if d.lower()!=concept.lower() and d.lower() not in [x.lower() for x in distractors]: distractors.append(d)
+        fallback=["Stack","Queue","Linked List","Binary Tree","Graph","Array","Kruskal's Algorithm","AVL Tree"]
+        distractors += [d for d in fallback if d.lower()!=concept.lower() and d.lower() not in [x.lower() for x in distractors]]
         if len(distractors)<3: continue
-        opts=rng.sample(distractors,3)+[concept]
-        rng.shuffle(opts)
-        questions.append({"question":f"Which concept is described by the following statement?\n\n{definition}","options":opts,"answer":concept,"source":source,"explanation":f"The notes define {concept} as: {definition}.","topic":concept})
-    # If no definition-style statements, make concept recognition questions from clean key terms only.
-    if not questions:
-        kws=[w.title() for w,_ in keyword_counts(text,12)]
-        for term in kws[:limit]:
-            questions.append({"question":f"Which term is an important concept in the uploaded material?","options":rng.sample(list(dict.fromkeys(kws+['Algorithm','Memory','Program','Computer']))[:4],min(4,len(set(kws+['Algorithm','Memory','Program','Computer'])))),"answer":term,"source":"Key term extracted from the uploaded notes.","explanation":f"{term} appears as a key term in the uploaded notes.","topic":term})
+        opts=rng.sample(distractors,3)+[concept]; rng.shuffle(opts)
+        questions.append({"question":f"Which concept is described by this statement?\n\n{definition}","options":opts,"answer":concept,
+                          "source":source,"explanation":f"The notes describe {concept} as: {definition}.","topic":concept})
     return questions[:limit]
 
 def answer_from_notes(question,text):
+    if ai_ready():
+        # Retrieve the most relevant paragraphs before asking the model.
+        qwords=set(tokenize(question)); paras=[p.strip() for p in re.split(r"\n\s*\n|(?<=[.!?])\s+(?=[A-Z])",text) if len(p.strip())>35]
+        scored=[]
+        for para in paras:
+            overlap=len(qwords & set(tokenize(para)))
+            if overlap: scored.append((overlap,para))
+        scored.sort(key=lambda x:x[0],reverse=True)
+        context="\n\n".join(p for _,p in scored[:8])[:10000] or source_context(text,9000)
+        prompt=f"""You are IntelliStudy, a patient BTech-level AI tutor. Answer the student's question using the uploaded course notes as the primary source. Give a direct answer, explain the reasoning in simple language, and include a relevant example if useful. Never invent a claim or pretend the PDF contains something it does not. If the notes do not cover it, say so clearly and then optionally add a separately labelled general explanation.\nSTUDENT QUESTION: {question}\nRELEVANT EXCERPTS FROM THE PDF:\n{context}"""
+        return gemini_text(prompt)
     q=set(tokenize(question)); scored=[]
-    for s in split_sentences(text):
-        terms=set(tokenize(s)); overlap=len(q & terms)
-        if overlap: scored.append((overlap/(len(q)**.5 or 1),s))
+    for sent in split_sentences(text):
+        terms=set(tokenize(sent)); overlap=len(q & terms)
+        if overlap: scored.append((overlap/(len(q)**.5 or 1),sent))
     scored.sort(key=lambda x:x[0],reverse=True)
     if not scored: return "I couldn't find a close match in this PDF. Try asking with a term used in the notes."
-    return " ".join(s for _,s in scored[:3])
+    return " ".join(sent for _,sent in scored[:3])
 
 # -------------------- Session state --------------------
 init_db()
@@ -175,6 +227,12 @@ for key,default in {"doc_text":"","doc_name":"","questions":[],"quiz":[],"quiz_s
 
 # -------------------- Navigation --------------------
 st.sidebar.markdown("<div style='padding:10px 4px 18px'><div style='font-size:2rem'>📘 <b>IntelliStudy</b></div><div style='color:#c8c8df;font-size:.9rem'>Your personal study companion</div></div>",unsafe_allow_html=True)
+st.sidebar.markdown("**AI tutor connection**")
+key_value=st.sidebar.text_input("Gemini API key", type="password", placeholder="Paste your key", help="Get a key from Google AI Studio. Never paste it into GitHub or app.py.")
+if key_value: st.session_state.gemini_key=key_value
+if ai_ready(): st.sidebar.success("Real Gemini AI connected")
+else: st.sidebar.warning("AI key needed for natural understanding")
+st.sidebar.caption("You can also save GEMINI_API_KEY in Streamlit Settings → Secrets.")
 page=st.sidebar.radio("LEARNING SPACE",["Overview","Upload & Notes","Practice Questions","Ask Your Notes","Smart Quiz","My Progress","Study Planner"],label_visibility="visible")
 st.sidebar.markdown("---")
 if st.session_state.doc_text:
@@ -315,4 +373,4 @@ elif page=="Study Planner":
         st.caption("Suggestions are based on recurring terms in the uploaded document.")
 
 st.markdown("---")
-st.caption("IntelliStudy • Python + Streamlit • PDF text extraction + rule-based NLP prototype. No external AI API is connected.")
+st.caption("IntelliStudy • Streamlit + Gemini AI when an API key is configured. Without a key, limited local text retrieval is used.")
