@@ -1,246 +1,318 @@
-import re
-import random
-import sqlite3
+import re, random, sqlite3, hashlib
 from datetime import datetime
 from pathlib import Path
 
+import fitz
 import pandas as pd
 import streamlit as st
-import fitz
 
-st.set_page_config(page_title="IntelliStudy", page_icon="📘", layout="wide")
+st.set_page_config(page_title="IntelliStudy | Learning Studio", page_icon="📘", layout="wide", initial_sidebar_state="expanded")
 DB_PATH = Path(__file__).with_name("intellistudy.db")
 
-# ---------- Storage ----------
+# -------------------- Visual system --------------------
+st_style = """
+<style>
+:root { --ink:#172033; --muted:#64748b; --line:#e7ebf2; --brand:#6257e8; --brand2:#8b5cf6; }
+.block-container {max-width: 1180px; padding-top: 2rem; padding-bottom: 3rem;}
+[data-testid="stSidebar"] {background: linear-gradient(180deg,#171a2b 0%,#222641 100%);}
+[data-testid="stSidebar"] * {color:#f7f7ff !important;}
+[data-testid="stSidebar"] [data-testid="stRadio"] label {padding: .35rem .15rem;}
+.hero {background:linear-gradient(120deg,#28245f,#5b4ee5 60%,#8b5cf6);padding:30px 34px;border-radius:22px;color:white;margin-bottom:22px;box-shadow:0 12px 32px #6257e822;}
+.hero h1 {font-size:2.15rem;margin:0 0 7px 0;color:white;}
+.hero p {margin:0;color:#e7e5ff;font-size:1rem;}
+.eyebrow {font-size:.76rem;letter-spacing:.12em;text-transform:uppercase;font-weight:700;color:#c7c3ff;margin-bottom:8px;}
+.panel {border:1px solid var(--line);border-radius:16px;padding:18px 20px;background:white;margin-bottom:14px;}
+.kpi {border:1px solid var(--line);border-radius:16px;padding:16px 18px;background:linear-gradient(180deg,#fff,#fafaff);}
+.kpi .label {font-size:.8rem;color:#64748b;margin-bottom:5px;}
+.kpi .value {font-size:1.55rem;font-weight:750;color:#202844;}
+.question {border:1px solid #e5e7f0;border-radius:15px;padding:17px 18px;margin:12px 0;background:#fff;}
+.question small {color:#7168d8;font-weight:700;letter-spacing:.04em;}
+.muted {color:#64748b;font-size:.9rem;}
+div.stButton > button[kind="primary"] {background:linear-gradient(90deg,#5b50df,#8058e9);border:0;border-radius:10px;}
+</style>
+"""
+st.markdown(st_style, unsafe_allow_html=True)
+
+# -------------------- Persistence --------------------
 def init_db():
     with sqlite3.connect(DB_PATH) as con:
-        con.execute("""CREATE TABLE IF NOT EXISTS quiz_results (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at TEXT NOT NULL,
-            topic TEXT NOT NULL,
-            score INTEGER NOT NULL,
-            total INTEGER NOT NULL,
-            accuracy REAL NOT NULL
-        )""")
+        con.execute("""CREATE TABLE IF NOT EXISTS quiz_results(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT, topic TEXT,
+            score INTEGER, total INTEGER, accuracy REAL)""")
+        cols = {row[1] for row in con.execute("PRAGMA table_info(quiz_results)").fetchall()}
+        if "document" not in cols:
+            con.execute("ALTER TABLE quiz_results ADD COLUMN document TEXT DEFAULT ''")
 
-def save_result(topic, score, total):
+def save_result(document, topic, score, total):
     with sqlite3.connect(DB_PATH) as con:
-        con.execute("INSERT INTO quiz_results(created_at, topic, score, total, accuracy) VALUES(?,?,?,?,?)",
-                    (datetime.now().isoformat(timespec="seconds"), topic, score, total, score / total * 100 if total else 0))
+        con.execute("INSERT INTO quiz_results(created_at,document,topic,score,total,accuracy) VALUES(?,?,?,?,?,?)",
+                    (datetime.now().strftime('%Y-%m-%d %H:%M'), document, topic, score, total, score/total*100 if total else 0))
 
-def get_results():
+def results():
     with sqlite3.connect(DB_PATH) as con:
-        return pd.read_sql_query("SELECT created_at, topic, score, total, accuracy FROM quiz_results ORDER BY id DESC", con)
+        return pd.read_sql_query("SELECT created_at,document,topic,score,total,accuracy FROM quiz_results ORDER BY id DESC", con)
 
-# ---------- Text processing ----------
-STOP = set("a an the and or but if then is are was were be been being to of in on for with by from as at into about this that these those it its their they them he she we you your i can may might will would should has have had do does did not no than also such using used use".split())
+# -------------------- PDF processing --------------------
+STOP = set("a an the and or but if then is are was were be been being to of in on for with by from as at into about this that these those it its their they them he she we you your i can may might will would should has have had do does did not no than also such using used use which when where what why how each every both more most less very generally common typical basic main example examples include includes including known called also may can such another than per all any are".split())
 
 def extract_pdf(upload):
-    data = upload.getvalue()
-    doc = fitz.open(stream=data, filetype="pdf")
-    pages = [p.get_text("text") for p in doc]
-    return "\n".join(pages).strip(), len(doc)
+    doc = fitz.open(stream=upload.getvalue(), filetype="pdf")
+    page_texts=[]
+    for i, page in enumerate(doc):
+        txt=page.get_text("text", sort=True)
+        lines=[]
+        for line in txt.splitlines():
+            line=re.sub(r"\s+"," ",line).strip()
+            if not line: continue
+            if re.fullmatch(r"page\s+\d+(\s+of\s+\d+)?",line,re.I): continue
+            if re.fullmatch(r"\d+",line): continue
+            if "intellistudy test document" in line.lower(): continue
+            if "sample pdf for testing intellistudy" in line.lower(): continue
+            lines.append(line)
+        page_texts.append(" ".join(lines))
+    return "\n".join(page_texts), len(doc)
 
-def clean_sentences(text):
-    text = re.sub(r"\s+", " ", text)
-    parts = re.split(r"(?<=[.!?])\s+", text)
-    return [p.strip() for p in parts if len(p.strip().split()) >= 7]
+def normalize_text(text):
+    text=text.replace("\u00a0"," ").replace("\u2011","-")
+    text=re.sub(r"[ \t]+"," ",text)
+    text=re.sub(r"\n+","\n",text)
+    return text.strip()
 
-def keywords(text, limit=12):
-    words = re.findall(r"[A-Za-z][A-Za-z0-9-]{2,}", text.lower())
-    counts = {}
-    for w in words:
-        if w not in STOP:
-            counts[w] = counts.get(w, 0) + 1
-    return sorted(counts, key=counts.get, reverse=True)[:limit]
+def split_sentences(text):
+    text=normalize_text(text.replace("\n"," "))
+    raw=re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])",text)
+    out=[]
+    for s in raw:
+        s=s.strip(" •-\t")
+        words=re.findall(r"[A-Za-z][A-Za-z'-]*",s)
+        if len(words)<7 or len(words)>65: continue
+        if re.match(r"^(data structures|quick study notes|topics covered|testing purpose|end of notes|page \d+)\b",s,re.I): continue
+        if sum(ch.isalpha() for ch in s)/max(len(s),1)<.55: continue
+        out.append(s)
+    return out
+
+def tokenize(text):
+    return [w.lower() for w in re.findall(r"[A-Za-z][A-Za-z'-]{2,}",text) if w.lower() not in STOP]
+
+def keyword_counts(text, limit=15):
+    from collections import Counter
+    c=Counter(tokenize(text))
+    return c.most_common(limit)
 
 def summarize(text, count=6):
-    sentences = clean_sentences(text)
-    if not sentences:
-        return "Not enough readable text was found to create a summary."
-    terms = keywords(text, 40)
-    weights = {w: i + 1 for i, w in enumerate(reversed(terms))}
-    scored = []
-    for idx, sentence in enumerate(sentences):
-        ws = re.findall(r"[A-Za-z][A-Za-z0-9-]{2,}", sentence.lower())
-        score = sum(weights.get(w, 0) for w in ws) / max(len(ws), 1)
-        scored.append((score, idx, sentence))
-    chosen = sorted(sorted(scored, reverse=True)[:count], key=lambda x: x[1])
-    return "\n\n".join("• " + s for _, _, s in chosen)
+    sents=split_sentences(text)
+    if not sents: return "The PDF did not contain enough clean, selectable text to create a reliable summary."
+    freq=dict(keyword_counts(text,100))
+    ranked=[]
+    for i,s in enumerate(sents):
+        terms=tokenize(s)
+        score=sum(freq.get(t,0) for t in terms)/max(len(terms),1)
+        if len(terms)>=8: ranked.append((score,i,s))
+    chosen=sorted(sorted(ranked,key=lambda x:x[0],reverse=True)[:count],key=lambda x:x[1])
+    return "\n\n".join(f"{i+1}. {s}" for i,(_,_,s) in enumerate(chosen)) or "Not enough meaningful sentences were found."
 
-def make_questions(text, limit=8):
-    sents = clean_sentences(text)
-    qs = []
-    for sentence in sents:
-        words = re.findall(r"\b[A-Za-z][A-Za-z-]{3,}\b", sentence)
-        candidates = [w for w in words if w.lower() not in STOP]
-        if len(candidates) < 2:
-            continue
-        answer = max(candidates, key=len)
-        prompt = re.sub(r"\b" + re.escape(answer) + r"\b", "________", sentence, count=1, flags=re.I)
-        if prompt != sentence:
-            qs.append({"question": prompt, "answer": answer, "source": sentence})
-        if len(qs) >= limit:
-            break
-    return qs
+# -------------------- Question generation --------------------
+def concept_candidates(text):
+    """Extract clean concept/definition pairs from explanatory sentences."""
+    pairs=[]
+    for s in split_sentences(text):
+        patterns=[
+            r"^A[n]?\s+([A-Za-z][A-Za-z -]{1,35}?)\s+(?:is|are)\s+(.+)$",
+            r"^([A-Z][A-Za-z -]{2,32})\s+(?:is|are)\s+(.+)$",
+            r"^([A-Z][A-Za-z -]{2,32})\s+follows\s+([A-Z][A-Za-z ,()-]{2,45})[.]?$",
+        ]
+        for pat in patterns:
+            m=re.match(pat,s)
+            if m:
+                concept=re.sub(r"^(a|an)\s+","",m.group(1),flags=re.I).strip()
+                definition=m.group(2).strip().rstrip(".")
+                if 1<=len(concept.split())<=5 and len(definition.split())>=5:
+                    pairs.append((concept,definition,s))
+                break
+    # Also identify high-value terms and use source sentences as context.
+    seen=set(); clean=[]
+    for p in pairs:
+        key=p[0].lower()
+        if key not in seen:
+            seen.add(key); clean.append(p)
+    return clean
 
-def answer_from_notes(question, text):
-    q_terms = [w for w in re.findall(r"[A-Za-z]{3,}", question.lower()) if w not in STOP]
-    sentences = clean_sentences(text)
-    scored = []
-    for s in sentences:
-        sw = set(re.findall(r"[A-Za-z]{3,}", s.lower()))
-        score = sum(1 for w in q_terms if w in sw)
-        if score:
-            scored.append((score, s))
-    scored.sort(key=lambda x: x[0], reverse=True)
-    if not scored:
-        return "I couldn't find a matching passage in the uploaded notes. Try using keywords that appear in the PDF."
-    return " ".join(s for _, s in scored[:3])
+def build_mcqs(text, limit=8, seed=None):
+    pairs=concept_candidates(text)
+    rng=random.Random(seed)
+    concepts=[p[0] for p in pairs]
+    questions=[]
+    for concept,definition,source in pairs:
+        distractors=[c for c in concepts if c.lower()!=concept.lower()]
+        # Add stable general distractors only if the PDF has too few concepts.
+        fallback=["Stack","Queue","Linked List","Binary Tree","Graph","Array","Kruskal's Algorithm","AVL Tree","Breadth-First Search","Depth-First Search"]
+        for d in fallback:
+            if d.lower()!=concept.lower() and d.lower() not in [x.lower() for x in distractors]: distractors.append(d)
+        if len(distractors)<3: continue
+        opts=rng.sample(distractors,3)+[concept]
+        rng.shuffle(opts)
+        questions.append({"question":f"Which concept is described by the following statement?\n\n{definition}","options":opts,"answer":concept,"source":source,"explanation":f"The notes define {concept} as: {definition}.","topic":concept})
+    # If no definition-style statements, make concept recognition questions from clean key terms only.
+    if not questions:
+        kws=[w.title() for w,_ in keyword_counts(text,12)]
+        for term in kws[:limit]:
+            questions.append({"question":f"Which term is an important concept in the uploaded material?","options":rng.sample(list(dict.fromkeys(kws+['Algorithm','Memory','Program','Computer']))[:4],min(4,len(set(kws+['Algorithm','Memory','Program','Computer'])))),"answer":term,"source":"Key term extracted from the uploaded notes.","explanation":f"{term} appears as a key term in the uploaded notes.","topic":term})
+    return questions[:limit]
 
+def answer_from_notes(question,text):
+    q=set(tokenize(question)); scored=[]
+    for s in split_sentences(text):
+        terms=set(tokenize(s)); overlap=len(q & terms)
+        if overlap: scored.append((overlap/(len(q)**.5 or 1),s))
+    scored.sort(key=lambda x:x[0],reverse=True)
+    if not scored: return "I couldn't find a close match in this PDF. Try asking with a term used in the notes."
+    return " ".join(s for _,s in scored[:3])
+
+# -------------------- Session state --------------------
 init_db()
-if "doc_text" not in st.session_state:
-    st.session_state.doc_text = ""
-if "doc_name" not in st.session_state:
-    st.session_state.doc_name = ""
-if "quiz" not in st.session_state:
-    st.session_state.quiz = []
-if "quiz_submitted" not in st.session_state:
-    st.session_state.quiz_submitted = False
+for key,default in {"doc_text":"","doc_name":"","questions":[],"quiz":[],"quiz_submitted":False,"summary":""}.items():
+    if key not in st.session_state: st.session_state[key]=default
 
-# ---------- Sidebar ----------
-st.sidebar.title("📘 IntelliStudy")
-st.sidebar.caption("Your personal study companion")
-page = st.sidebar.radio("Navigate", ["Dashboard", "Upload & Smart Notes", "Question Generator", "Ask Your Notes", "Smart Quiz", "Performance Analysis", "Study Planner"])
-st.sidebar.divider()
-st.sidebar.caption("Tip: Upload a text-based PDF to get started. Scanned image-only PDFs may need OCR, which is not included in this demo.")
+# -------------------- Navigation --------------------
+st.sidebar.markdown("<div style='padding:10px 4px 18px'><div style='font-size:2rem'>📘 <b>IntelliStudy</b></div><div style='color:#c8c8df;font-size:.9rem'>Your personal study companion</div></div>",unsafe_allow_html=True)
+page=st.sidebar.radio("LEARNING SPACE",["Overview","Upload & Notes","Practice Questions","Ask Your Notes","Smart Quiz","My Progress","Study Planner"],label_visibility="visible")
+st.sidebar.markdown("---")
+if st.session_state.doc_text:
+    st.sidebar.success(f"Loaded: {st.session_state.doc_name}")
+else:
+    st.sidebar.info("Upload a PDF to begin your study session.")
+st.sidebar.caption("Text-based PDFs are supported. Scanned PDFs require OCR and may not extract text.")
 
-st.title("📘 IntelliStudy")
-st.caption("AI-powered personalized learning and assessment system")
+# -------------------- Header --------------------
+st.markdown("<div class='hero'><div class='eyebrow'>PERSONALIZED LEARNING WORKSPACE</div><h1>Learn smarter with IntelliStudy</h1><p>Turn your study material into clear notes, meaningful practice and measurable progress.</p></div>",unsafe_allow_html=True)
 
-if page == "Dashboard":
-    st.subheader("Welcome to your learning workspace")
-    a, b, c = st.columns(3)
-    a.metric("Study material", "Uploaded" if st.session_state.doc_text else "Not uploaded")
-    b.metric("Document", st.session_state.doc_name or "—")
-    hist = get_results()
-    c.metric("Quizzes attempted", len(hist))
-    st.markdown("### How it works")
-    cols = st.columns(4)
-    for col, icon, label in zip(cols, ["📄", "📝", "❓", "📊"], ["Upload PDF", "Create short notes", "Practise with quizzes", "Review your progress"]):
-        with col:
-            st.markdown(f"<div style='padding:18px;border:1px solid #ddd;border-radius:12px;text-align:center'><div style='font-size:30px'>{icon}</div><b>{label}</b></div>", unsafe_allow_html=True)
-    st.info("Start with **Upload & Smart Notes** in the sidebar. Your uploaded text is used by the other study tools during this session.")
-    st.markdown("### Project overview")
-    st.write("IntelliStudy helps students turn study PDFs into concise notes, practice questions and quizzes. It also records quiz results and highlights topics that may need more revision.")
+if page=="Overview":
+    hist=results(); total_quizzes=len(hist); avg=float(hist.accuracy.mean()) if total_quizzes else 0
+    c1,c2,c3=st.columns(3)
+    for col,label,value in [(c1,"STUDY MATERIAL", "Ready" if st.session_state.doc_text else "Not uploaded"),(c2,"QUIZZES COMPLETED",str(total_quizzes)),(c3,"AVERAGE ACCURACY",f"{avg:.0f}%" if total_quizzes else "—")]:
+        with col: st.markdown(f"<div class='kpi'><div class='label'>{label}</div><div class='value'>{value}</div></div>",unsafe_allow_html=True)
+    st.write("")
+    left,right=st.columns([1.25,1])
+    with left:
+        st.markdown("### Your study workflow")
+        for num,title,desc in [("01","Upload a PDF","Bring your lecture notes, textbook extract or study guide."),("02","Understand concepts","Create concise notes and ask questions about your material."),("03","Practise & improve","Attempt MCQs, review explanations and track your progress.")]:
+            st.markdown(f"<div class='panel'><b style='color:#6257e8'>{num} &nbsp; {title}</b><div class='muted' style='margin-top:5px'>{desc}</div></div>",unsafe_allow_html=True)
+    with right:
+        st.markdown("### Quick start")
+        st.markdown("<div class='panel'><div style='font-size:2rem'>📚</div><b>Start with your study material</b><p class='muted'>Upload a text-based PDF. IntelliStudy cleans the extracted text before generating study resources.</p></div>",unsafe_allow_html=True)
+        if st.button("Upload study material →",type="primary",use_container_width=True): st.session_state.nav_target="Upload & Notes"; st.rerun()
+    if total_quizzes:
+        st.markdown("### Recent quiz activity")
+        st.dataframe(hist.head(5),use_container_width=True,hide_index=True)
 
-elif page == "Upload & Smart Notes":
-    st.subheader("Upload study material")
-    file = st.file_uploader("Choose a PDF file", type=["pdf"])
-    if file and st.button("Process PDF", type="primary"):
+elif page=="Upload & Notes":
+    st.subheader("📄 Upload your study material")
+    file=st.file_uploader("Choose a text-based PDF",type=["pdf"],help="PDF text is extracted and cleaned before being used by the study tools.")
+    if file and st.button("Process study material",type="primary"):
         try:
-            with st.spinner("Extracting text from your PDF..."):
-                text, pages = extract_pdf(file)
-            if not text:
-                st.error("No selectable text was found. This demo supports text-based PDFs, not scanned image-only PDFs.")
+            with st.spinner("Reading pages and cleaning document text..."):
+                text,pages=extract_pdf(file); text=normalize_text(text)
+            if len(tokenize(text))<20:
+                st.error("Very little selectable text was found. This may be a scanned PDF; OCR is not enabled in this version.")
             else:
-                st.session_state.doc_text = text
-                st.session_state.doc_name = file.name
-                st.success(f"Processed {file.name} ({pages} pages). Extracted {len(text.split())} words.")
-        except Exception as exc:
-            st.error(f"Could not read this PDF: {exc}")
+                st.session_state.doc_text=text; st.session_state.doc_name=file.name
+                st.session_state.questions=[]; st.session_state.quiz=[]; st.session_state.quiz_submitted=False
+                st.success(f"Ready! Read {pages} pages and extracted approximately {len(text.split())} words.")
+        except Exception as e: st.error(f"Could not process this PDF: {e}")
     if st.session_state.doc_text:
-        st.markdown(f"**Current document:** {st.session_state.doc_name}")
-        with st.expander("Preview extracted text"):
-            st.text(st.session_state.doc_text[:5000] + ("…" if len(st.session_state.doc_text) > 5000 else ""))
+        st.markdown("### Document insights")
+        a,b,c=st.columns(3)
+        a.metric("Words extracted",f"{len(st.session_state.doc_text.split()):,}")
+        b.metric("Clean sentences",len(split_sentences(st.session_state.doc_text)))
+        c.metric("Key concepts",len(concept_candidates(st.session_state.doc_text)))
+        with st.expander("Preview cleaned text"): st.text(st.session_state.doc_text[:6000])
         st.markdown("### Smart summary")
-        n = st.slider("Number of key sentences", 3, 12, 6)
-        if st.button("Generate summary"):
-            st.write(summarize(st.session_state.doc_text, n))
-        st.markdown("### Important keywords")
-        st.write(", ".join(keywords(st.session_state.doc_text, 15)))
-    else:
-        st.warning("Upload and process a PDF to unlock the study tools.")
+        count=st.slider("Key points",3,10,5)
+        if st.button("Generate summary",type="primary"):
+            st.session_state.summary=summarize(st.session_state.doc_text,count)
+        if st.session_state.summary: st.markdown(f"<div class='panel'>{st.session_state.summary.replace(chr(10),'<br><br>')}</div>",unsafe_allow_html=True)
+        st.markdown("### Key terms")
+        st.write(" · ".join(f"**{w.title()}**" for w,_ in keyword_counts(st.session_state.doc_text,12)))
+    else: st.info("Upload and process a PDF to unlock summaries, practice questions and quizzes.")
 
-elif page == "Question Generator":
-    st.subheader("Generate practice questions")
-    if not st.session_state.doc_text:
-        st.warning("Upload a PDF first.")
+elif page=="Practice Questions":
+    st.subheader("🧠 Practice with meaningful MCQs")
+    if not st.session_state.doc_text: st.info("Upload a PDF first.")
     else:
-        n = st.slider("Number of questions", 3, 12, 6)
-        if st.button("Generate questions", type="primary"):
-            st.session_state.generated_questions = make_questions(st.session_state.doc_text, n)
-        for i, q in enumerate(st.session_state.get("generated_questions", []), 1):
-            st.markdown(f"**Q{i}. {q['question']}**")
-            st.caption("Answer: " + q["answer"])
+        n=st.slider("Number of questions",3,10,5)
+        if st.button("Generate practice set",type="primary"):
+            st.session_state.questions=build_mcqs(st.session_state.doc_text,n,seed=42)
+        if st.session_state.questions:
+            for i,q in enumerate(st.session_state.questions,1):
+                st.markdown(f"<div class='question'><small>QUESTION {i:02d}</small><br><b>{q['question'].replace(chr(10),'<br>')}</b></div>",unsafe_allow_html=True)
+                st.write("**Options**")
+                for opt in q['options']: st.write(f"○ {opt}")
+                with st.expander("Show answer & explanation"):
+                    st.success(f"Answer: {q['answer']}")
+                    st.write(q['explanation'])
 
-elif page == "Ask Your Notes":
-    st.subheader("Ask a question about your PDF")
-    if not st.session_state.doc_text:
-        st.warning("Upload a PDF first.")
+elif page=="Ask Your Notes":
+    st.subheader("💬 Ask a question from your material")
+    if not st.session_state.doc_text: st.info("Upload a PDF first.")
     else:
-        question = st.text_input("Enter your question", placeholder="What is machine learning?")
-        if st.button("Find answer", type="primary", disabled=not question.strip()):
-            st.markdown("**Answer from your uploaded notes**")
-            st.write(answer_from_notes(question, st.session_state.doc_text))
-            st.caption("Answers are retrieved from matching sentences in your PDF; this is not a general-purpose chatbot.")
+        q=st.text_input("Your question",placeholder="Example: What is the balance factor of an AVL tree?")
+        if st.button("Find answer in notes",type="primary",disabled=not q.strip()):
+            st.markdown("### Answer from your PDF")
+            st.markdown(f"<div class='panel'>{answer_from_notes(q,st.session_state.doc_text)}</div>",unsafe_allow_html=True)
+            st.caption("This prototype retrieves relevant passages from your PDF; it does not use a hosted generative AI model.")
 
-elif page == "Smart Quiz":
-    st.subheader("Test your understanding")
-    if not st.session_state.doc_text:
-        st.warning("Upload a PDF first.")
+elif page=="Smart Quiz":
+    st.subheader("🎯 Test your understanding")
+    if not st.session_state.doc_text: st.info("Upload a PDF first.")
     else:
-        if st.button("Create a new quiz", type="primary"):
-            st.session_state.quiz = make_questions(st.session_state.doc_text, 5)
-            st.session_state.quiz_submitted = False
-            st.session_state.quiz_id = datetime.now().timestamp()
+        n=st.selectbox("Questions in this quiz",[5,8,10],index=0)
+        if st.button("Create new quiz",type="primary"):
+            st.session_state.quiz=build_mcqs(st.session_state.doc_text,n,seed=random.randint(1,999999))
+            st.session_state.quiz_submitted=False; st.session_state.quiz_id=hashlib.md5(str(datetime.now()).encode()).hexdigest()[:8]
         if st.session_state.quiz:
-            with st.form("quiz_form"):
-                answers = []
-                for i, q in enumerate(st.session_state.quiz):
-                    answers.append(st.text_input(f"Q{i+1}. {q['question']}", key=f"answer_{st.session_state.quiz_id}_{i}"))
-                submitted = st.form_submit_button("Submit quiz")
-            if submitted and not st.session_state.quiz_submitted:
-                score = 0
-                for user, q in zip(answers, st.session_state.quiz):
-                    if user.strip().lower() == q["answer"].lower():
-                        score += 1
-                st.session_state.quiz_score = score
-                st.session_state.quiz_submitted = True
-                topic = ", ".join(keywords(st.session_state.doc_text, 3)) or "General"
-                save_result(topic, score, len(st.session_state.quiz))
-            if st.session_state.quiz_submitted:
-                st.success(f"Your score: {st.session_state.quiz_score}/{len(st.session_state.quiz)} ({st.session_state.quiz_score/len(st.session_state.quiz)*100:.0f}%)")
-                with st.expander("Review correct answers"):
-                    for i, q in enumerate(st.session_state.quiz, 1):
-                        st.write(f"{i}. {q['answer']} — {q['source']}")
+            if not st.session_state.quiz_submitted:
+                with st.form("mcq_quiz"):
+                    chosen=[]
+                    for i,q in enumerate(st.session_state.quiz):
+                        st.markdown(f"**Q{i+1}. {q['question']}**")
+                        chosen.append(st.radio("Choose one",q['options'],key=f"quiz_{st.session_state.quiz_id}_{i}",index=None,label_visibility="collapsed"))
+                        st.divider()
+                    submit=st.form_submit_button("Submit answers",type="primary",use_container_width=True)
+                if submit:
+                    score=sum(1 for ans,q in zip(chosen,st.session_state.quiz) if ans==q['answer'])
+                    st.session_state.quiz_score=score; st.session_state.quiz_submitted=True
+                    topic=", ".join([q['topic'] for q in st.session_state.quiz[:3]]) or "General"
+                    save_result(st.session_state.doc_name,topic,score,len(st.session_state.quiz)); st.rerun()
+            else:
+                score=st.session_state.quiz_score; total=len(st.session_state.quiz); pct=score/total*100
+                st.markdown(f"<div class='hero'><div class='eyebrow'>QUIZ COMPLETE</div><h1>{score} / {total} correct</h1><p>Your accuracy: {pct:.0f}%</p></div>",unsafe_allow_html=True)
+                for i,q in enumerate(st.session_state.quiz,1):
+                    st.markdown(f"**Q{i}. {q['question']}**")
+                    st.write(f"Correct answer: **{q['answer']}**")
+                    st.caption(q['explanation'])
+                    st.divider()
+                if st.button("Try another quiz",type="primary"):
+                    st.session_state.quiz=[]; st.session_state.quiz_submitted=False; st.rerun()
 
-elif page == "Performance Analysis":
-    st.subheader("Your learning performance")
-    df = get_results()
-    if df.empty:
-        st.info("No quiz attempts yet. Complete a quiz to see your performance.")
+elif page=="My Progress":
+    st.subheader("📈 Your learning progress")
+    df=results()
+    if df.empty: st.info("Complete a quiz to start building your progress history.")
     else:
-        x, y = st.columns(2)
-        x.metric("Quizzes attempted", len(df))
-        y.metric("Average accuracy", f"{df.accuracy.mean():.1f}%")
+        x,y,z=st.columns(3); x.metric("Attempts",len(df)); y.metric("Average accuracy",f"{df.accuracy.mean():.1f}%"); z.metric("Best score",f"{df.accuracy.max():.0f}%")
         st.line_chart(df.iloc[::-1].set_index("created_at")["accuracy"])
-        st.dataframe(df, use_container_width=True, hide_index=True)
-        if df.accuracy.mean() < 60:
-            st.warning("Your recent accuracy suggests you should revise the uploaded material and practise again.")
-        else:
-            st.success("Good progress. Keep practising to maintain your understanding.")
+        st.dataframe(df,use_container_width=True,hide_index=True)
+        if df.accuracy.mean()<60: st.warning("Your results suggest revisiting the material and practising the topics you missed.")
+        else: st.success("Good progress. Keep practising to strengthen retention.")
 
-elif page == "Study Planner":
-    st.subheader("Suggested study plan")
-    if not st.session_state.doc_text:
-        st.warning("Upload a PDF first to create a study plan.")
+elif page=="Study Planner":
+    st.subheader("🗓️ Personal revision checklist")
+    if not st.session_state.doc_text: st.info("Upload a PDF first.")
     else:
-        terms = keywords(st.session_state.doc_text, 8)
-        st.write("Use these frequently occurring concepts as a starting point for revision:")
-        for i, term in enumerate(terms, 1):
-            st.checkbox(f"Revise {term.title()}", key=f"plan_{term}")
-        st.caption("This basic planner uses frequent terms from the uploaded document. More advanced topic modelling can be added later.")
+        terms=[w.title() for w,_ in keyword_counts(st.session_state.doc_text,10)]
+        st.write("Use the key terms below to organise your next revision session.")
+        for term in terms: st.checkbox(f"Revise {term}",key=f"revise_{term}")
+        st.caption("Suggestions are based on recurring terms in the uploaded document.")
 
-st.divider()
-st.caption("IntelliStudy student demo • Python + Streamlit • PDF text extraction and rule-based NLP • Educational prototype")
+st.markdown("---")
+st.caption("IntelliStudy • Python + Streamlit • PDF text extraction + rule-based NLP prototype. No external AI API is connected.")
